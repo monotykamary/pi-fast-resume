@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate as tick } from "node:timers/promises";
@@ -11,13 +11,17 @@ const hostEntry = import.meta.resolve("@earendil-works/pi-coding-agent");
 const { KeybindingsManager } = await import(new URL("./core/keybindings.js", hostEntry).href);
 const hostTheme = await import(new URL("./modes/interactive/theme/theme.js", hostEntry).href);
 const tempDirs: string[] = [];
+function makeTempDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), "parent-filter-"));
+  tempDirs.push(dir);
+  return dir;
+}
 afterEach(() => { for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
 
 // Exercise the real picker through its existing host entrypoint, using only
 // synthetic session files. No private-class exports or provider calls needed.
-async function withPicker(run: (picker: any, dir: string) => Promise<void>, childrenOnly = false) {
-  const dir = mkdtempSync(join(tmpdir(), "parent-filter-"));
-  tempDirs.push(dir);
+async function withPicker(run: (picker: any, dir: string) => Promise<void>, childrenOnly = false, agentDir = makeTempDir()) {
+  const dir = makeTempDir();
   const add = (id: string, parentSession?: string, name?: string, cwd = "/project") => {
     const entries: any[] = [{ type: "session", id, timestamp: "2026-01-01T00:00:00Z", cwd, parentSession }];
     if (name) entries.push({ type: "session_info", name });
@@ -49,10 +53,17 @@ async function withPicker(run: (picker: any, dir: string) => Promise<void>, chil
       return { cancelled: true };
     } },
   };
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
   try {
     handlers.get("session_start")({}, ctx);
     await (InteractiveMode.prototype as any).showSessionSelector.call({ session: { extensionRunner: { createCommandContext: () => ctx } } });
-  } finally { handlers.get("session_shutdown")({}, ctx); setKeybindings(previousBindings); }
+  } finally {
+    handlers.get("session_shutdown")({}, ctx);
+    setKeybindings(previousBindings);
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+  }
 }
 
 const ids = (picker: any): string[] => picker.sessionList.filteredNodes.map((n: any) => n.session.id).sort();
@@ -91,7 +102,37 @@ describe("parent-only picker shortcut", () => {
       expect(ids(picker)).toContain("grandchild");
       expect(ids(picker)).toContain("orphan");
     });
-    await withPicker(async picker => { expect(picker.sessionList.parentsOnly).toBe(false); });
+  });
+
+  it("remembers both states across picker and extension instances", async () => {
+    const agentDir = makeTempDir();
+    const statePath = join(agentDir, "pi-fast-resume-state.json");
+    await withPicker(async picker => {
+      expect(picker.sessionList.parentsOnly).toBe(false);
+      picker.handleInput("\x0f");
+      expect(JSON.parse(readFileSync(statePath, "utf-8"))).toEqual({ parentsOnly: true });
+    }, false, agentDir);
+    await withPicker(async picker => {
+      expect(ids(picker)).toEqual(["root", "standalone"]);
+      expect(picker.render(120).join("\n")).toContain("parents only (on)");
+      picker.handleInput("\x0f");
+      expect(JSON.parse(readFileSync(statePath, "utf-8"))).toEqual({ parentsOnly: false });
+    }, false, agentDir);
+    await withPicker(async picker => {
+      expect(ids(picker)).toContain("child");
+      expect(picker.render(120).join("\n")).toContain("parents only (off)");
+    }, false, agentDir);
+  });
+
+  it("starts off if the saved preference is unreadable", async () => {
+    const agentDir = makeTempDir();
+    const statePath = join(agentDir, "pi-fast-resume-state.json");
+    writeFileSync(statePath, "{");
+    await withPicker(async picker => {
+      expect(ids(picker)).toContain("child");
+      picker.handleInput("\x0f");
+      expect(JSON.parse(readFileSync(statePath, "utf-8"))).toEqual({ parentsOnly: true });
+    }, false, agentDir);
   });
 
   it("preserves a selected root and does not toggle in delete confirmation or rename input", async () => {

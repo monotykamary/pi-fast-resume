@@ -65,7 +65,7 @@ import {
   truncateToWidth,
   visibleWidth,
 } from "@earendil-works/pi-tui";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { unlink } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -125,6 +125,14 @@ function readConfig(): FastResumeConfig {
     return JSON.parse(raw) as FastResumeConfig;
   } catch {
     return {};
+  }
+}
+
+function readParentsOnly(path: string): boolean {
+  try {
+    return JSON.parse(readFileSync(path, "utf-8"))?.parentsOnly === true;
+  } catch {
+    return false;
   }
 }
 
@@ -807,6 +815,7 @@ class FastResumePicker extends Container {
     currentMetas: SessionFileMeta[],
     done: (result: FastResumeResult) => void,
     tuiRequestRender: () => void,
+    parentsOnlyStatePath: string,
     initialQuery?: string,
   ) {
     super();
@@ -835,6 +844,7 @@ class FastResumePicker extends Container {
     this.allSessions = null; // loaded in the background by startAllLoadBackground
 
     // Set initial data into the list
+    this.header.parentsOnly = this.sessionList.parentsOnly = readParentsOnly(parentsOnlyStatePath);
     this.sessionList.setSessions(initialCurrentSessions, false);
 
     // Seed an optional initial query from /fast-resume <query>
@@ -866,8 +876,14 @@ class FastResumePicker extends Container {
     this.sessionList.onToggleSort = () => this.toggleSortMode();
     this.sessionList.onToggleNameFilter = () => this.toggleNameFilter();
     this.sessionList.onToggleParentsOnly = () => {
-      this.sessionList.setParentsOnly(!this.sessionList.parentsOnly);
-      this.header.parentsOnly = this.sessionList.parentsOnly;
+      const parentsOnly = !this.sessionList.parentsOnly;
+      this.sessionList.setParentsOnly(parentsOnly);
+      this.header.parentsOnly = parentsOnly;
+      try {
+        writeFileSync(parentsOnlyStatePath, JSON.stringify({ parentsOnly }) + "\n");
+      } catch {
+        this.header.setStatusMessage({ type: "error", message: "Could not save the parents-only preference." }, 3000);
+      }
       this.tuiRequestRender();
     };
     this.sessionList.onTogglePath = (showPath) => {
@@ -1442,6 +1458,7 @@ async function showFastResumePicker(
         currentMetas,
         (result) => done(result),
         () => _tui.requestRender(),
+        join(getAgentDir(), "pi-fast-resume-state.json"),
         initialQuery,
       );
 

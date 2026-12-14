@@ -163,7 +163,7 @@ Built-in `/resume` controls, plus a parent-thread filter:
 
 Press **Ctrl+o** in the picker to hide child/forked sessions. Press it again to show all threads. The hint shows whether the filter is on. Parent threads are sessions with no `parentSession` in their header, including standalone sessions; a child remains hidden even if its parent is missing or outside the current scope. Sessions without ancestry metadata cannot be identified as children.
 
-The filter works together with search, named-only filtering, sorting, and both scopes. It stays active while rows load and resets when you reopen the picker. Existing configured session shortcuts take priority if rebound to Ctrl+o.
+The filter works together with search, named-only filtering, sorting, and both scopes. The picker remembers your last choice across projects and Pi restarts on this machine. It starts off until you turn it on. Existing configured session shortcuts take priority if rebound to Ctrl+o.
 
 ### Scope
 
