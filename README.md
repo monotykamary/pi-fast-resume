@@ -16,7 +16,7 @@ _Reads just enough of each file to show the title row — first results in **6ms
 > **`/resume` takes 5.6 seconds** when you have 1,700+ sessions.
 > pi-fast-resume's `/fast-resume` takes **6 milliseconds**.
 
-Same picker UI and standard keybindings as `/resume`, plus a parent-thread-only toggle. The difference is pi-fast-resume never parses the full JSONL. For each file it streams complete lines forward just until the first user message (the title), then reads a bounded tail near EOF to recover the latest session name (which pi appends on `/rename`). Everything between is full message history the picker never shows. Search matches against the first message only (see [Known Limitations](#known-limitations)).
+Same picker UI and standard keybindings as `/resume`, plus a parent-thread-only toggle. Fast Resume shows the first page using cached metadata or a partial read. It resolves saved names in the background without parsing the conversation for full-text search. Search matches against the name, first message, ID, and project path.
 
 ```
 ──────────────────────────────────────────────────────────
@@ -35,6 +35,8 @@ search: fix auth bug_
 ──────────────────────────────────────────────────────────
 ```
 
+Fast Resume keeps a rebuildable local index in Pi’s agent directory. The picker still checks which session files exist and whether they changed, but unchanged files do not need to be reopened. The first visit to a scope can take longer to finish resolving older titles; searches and the initial list stay available while that runs. Other projects are scanned only when you switch to **All**. The index contains session metadata and first-message previews, not complete transcripts, and nothing is uploaded. To rebuild it, close Pi and remove the local <code>pi-fast-resume-index</code> directory. Do not remove the session files.
+
 ## Benchmarks
 
 Tested with **1,771 sessions, 1.46 GB** of JSONL data on disk.
@@ -47,7 +49,7 @@ Tested with **1,771 sessions, 1.46 GB** of JSONL data on disk.
 | **pi-fast-resume (partial read)** | **6 ms**     | ~580 ms   |
 | DuckDB NDJSON full scan           | 2,560 ms     | 2,560 ms  |
 
-> The all-dirs `stat()` pass (~100 ms at scale) now runs **after** first paint, so first paint no longer depends on total session count — only on the current project's session dir.
+> These are historical partial-reader benchmarks, not measurements of the index.
 
 <details>
 <summary><strong>Full benchmark table</strong></summary>
@@ -56,7 +58,7 @@ Tested with **1,771 sessions, 1.46 GB** of JSONL data on disk.
 | ------------------------------------------- | --------- | ------------------------------------------ |
 | `SessionManager.listAll()` (current)        | ~5,600 ms | Full parse of every file                   |
 | DuckDB `read_ndjson` full query             | ~2,560 ms | Still reads all 1.46 GB, but multithreaded |
-| Node.js streaming partial read (this extension) | ~370 ms | All ~2,550 sessions; stops at first user message + bounded tail |
+| Node.js streaming partial read (this extension) | ~370 ms | All ~2,550 sessions; stops at first user message + bounded tail in that benchmark |
 | DuckDB persistent index (query all)         | ~49 ms    | After one-time build                       |
 | `node:sqlite` persistent index (query)      | ~52 ms    | Zero external deps                         |
 | **pi-fast-resume, first 30 sessions**       | **~6 ms** | **Streaming display**                      |
@@ -173,45 +175,12 @@ Press `Tab` to switch to **all sessions** — shows every session pi knows about
 
 ## How it works
 
-```
-stat() current dir's .jsonl ──► sort by mtime ──► stream top 30 forward
-      (~cheap, one dir)          (recent first)        (~6ms)
-                                                            │
-                                                            ▼
-                                                    ┌─────────────────┐
-                                                    │  Show picker    │
-                                                    │  immediately    │
-                                                    └────────┬────────┘
-                                                             │
-                          Background (after first paint):
-                          1. stream the rest of the current dir in batches of 50 (rows appear as they load)
-                          2. stat() ALL session dirs (~100ms at scale) — deferred off the critical path
-                          3. forward-load all-scope headers in batches of 50 (non-blocking via setImmediate)
-                          4. resolve rename names in the background (skip header-only files; bound each tail read)
-```
+1. List the current project’s session files and put the most recent first.
+2. Render the first 30 sessions from the index or a partial read. Stream the rest in batches.
+3. Check the tail of changed files for a saved title. When that misses, look for older title records in the background, without adding the transcript to the index.
+4. Repeat for other projects only after you press Tab to switch to **All**.
 
-1. **`stat()` the current project's session dir** — collect paths and mtimes (cheap, one directory)
-2. **Sort by mtime descending** — most recent sessions first
-3. **Stream the top 30 forward** line by line until the first user message (~6 ms for the first screen)
-4. **Show picker** — user can navigate, filter, and select immediately
-5. **Background load** — after first paint, stream the remaining current-scope sessions in batches of 50, then stat every session dir and forward-load the all-scope headers, non-blocking
-6. **Tab to switch scope** — filter to current project or show everything
-
-No indexing. No database. No persistent state. Just reads the files on disk.
-
-## Why not index?
-
-An indexed approach would be faster for subsequent queries, but at the cost of real complexity:
-
-|                     | Partial read        | Indexed (SQLite / DuckDB)         |
-| ------------------- | ------------------- | --------------------------------- |
-| First open          | 6 ms                | 2–4 s (index build)               |
-| Subsequent opens    | 6 ms (always fresh) | 50 ms + stale check               |
-| State to manage     | None                | Index file, staleness, corruption |
-| Dependencies        | None                | `node:sqlite` or DuckDB binary    |
-| Freshness guarantee | Always              | Requires staleness detection      |
-
-6 ms is fast enough. The data is always fresh because it's read from disk every time. No staleness bugs, no index corruption, no extra files in `~/.pi/`.
+The index is one small JSON file per session directory, not a database. The picker confirms which files exist and matches each cached entry against its file size and modified time. Long first messages are still searchable, but are not copied into the index.
 
 ## Hijack mode
 
@@ -260,7 +229,7 @@ None optimize the `/resume` picker itself — they either still fully parse ever
 
 ## Known Limitations
 
-The partial-read tradeoff that gives pi-fast-resume its speed comes with functional gaps vs. the built-in `/resume`. The forward stream reads exactly as many bytes as the first user message needs (no fixed window), so oversized first messages — `<skill>` injections, long pastes, base64 images — are parsed correctly. A rename is recovered only if it lives within a bounded tail near EOF (32 KB by default); a rename buried under more continued activity than that falls back to `firstMessage`.
+The partial-read tradeoff that gives pi-fast-resume its speed comes with functional gaps vs. the built-in `/resume`. The forward stream reads exactly as many bytes as the first user message needs (no fixed window), so oversized first messages — `<skill>` injections, long pastes, base64 images — are parsed correctly. Fast Resume checks the trailing 32 KB first. If that misses, it looks for older name records in the background. The first message remains visible until that finishes, and stays visible for unnamed sessions.
 
 | Area | Built-in `/resume` | pi-fast-resume | Impact |
 | ---- | ------------------ | -------------- | ------ |

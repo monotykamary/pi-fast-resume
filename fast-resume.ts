@@ -73,8 +73,6 @@ import { spawnSync } from "node:child_process";
 import {
   scanAllSessionDirs,
   scanSessionDir,
-  loadSessionHeaders,
-  loadSessionHeadersForward,
   resolveSessionNamesDeferred,
   sortByModified,
   sortByModifiedDesc,
@@ -83,6 +81,7 @@ import {
   type SessionHeader,
   type SessionFileMeta,
 } from "./src/scanner.js";
+import { ScopedSessionIndex, findOlderName } from "./src/session-index.js";
 import {
   parseSearchQuery,
   matchSession,
@@ -145,9 +144,8 @@ type StatusMessage = { type: "info" | "error"; message: string };
 
 // #2 — Load the current-scope sessions in two phases: forward-load the top-N
 // most-recent headers immediately (the first paint), and return the remaining
-// metas for the picker's background current-scope load. `allMetas` is every
-// current-scope meta (used to seed the path→meta lookup for rename-name
-// resolution). For custom session dirs, headers are filtered to the current cwd
+// metas for the picker's background current-scope load. For custom session
+// dirs, headers are filtered to the current cwd
 // (matching SessionManager.list); the cwd filter is re-applied to the
 // background batches so the streamed rows stay cwd-correct.
 function loadCurrentSessionsTopN(
@@ -155,18 +153,19 @@ function loadCurrentSessionsTopN(
   sessionDir: string | undefined,
   usesDefaultSessionDir: boolean,
   immediateCount: number,
-): { headers: SessionHeader[]; remaining: SessionFileMeta[]; allMetas: SessionFileMeta[] } {
-  if (!sessionDir) return { headers: [], remaining: [], allMetas: [] };
+  index: ScopedSessionIndex,
+): { headers: SessionHeader[]; remaining: SessionFileMeta[] } {
+  if (!sessionDir) return { headers: [], remaining: [] };
   const allMetas = sortByModifiedDesc(scanSessionDir(sessionDir));
   const immediateMetas = allMetas.slice(0, immediateCount);
   const remaining = allMetas.slice(immediateCount);
-  let headers = loadSessionHeadersForward(immediateMetas);
+  let headers = index.load(immediateMetas);
   if (!usesDefaultSessionDir) {
     // Custom session dirs may contain sessions from multiple cwds; filter to
     // the current one, matching SessionManager.list behavior.
     headers = filterByCwd(headers, cwd);
   }
-  return { headers: sortByModified(headers), remaining, allMetas };
+  return { headers: sortByModified(headers), remaining };
 }
 
 function loadAllSessionMetas(
@@ -446,10 +445,15 @@ class FastResumeSessionList implements Component {
     this.selectedIndex = retainedIndex >= 0 ? retainedIndex : 0;
   }
 
-  setSessions(sessions: SessionHeader[], showCwd: boolean): void {
+  setSessions(sessions: SessionHeader[], showCwd: boolean, preserveSelection = false): void {
+    const selectedPath = preserveSelection ? this.getSelectedSessionPath() : undefined;
     this.allSessions = sessions;
     this.showCwd = showCwd;
     this.filterSessions(this.searchInput.getValue());
+    if (selectedPath) {
+      const retained = this.filteredNodes.findIndex((node) => node.session.path === selectedPath);
+      if (retained >= 0) this.selectedIndex = retained;
+    }
   }
 
   // #5 — Drop the threaded-tree cache so the next filterSessions rebuilds it.
@@ -753,7 +757,7 @@ class FastResumePicker extends Container {
   private allLoading = false;
 
   private allMetas: SessionFileMeta[] = [];
-  private loadingAbort: AbortController | null = null;
+  private loadingAbort = new AbortController();
   private allLoadSeq = 0;
   private currentLoadSeq = 0;
   // #2 — Current-scope metas not yet forward-loaded (beyond the top-N immediate
@@ -765,10 +769,16 @@ class FastResumePicker extends Container {
   // name (which pi appends at EOF, past the forward stop) is resolved per file
   // in the background and applied in-place, so a row's name pops in without
   // blocking the initial render. See resolveSessionNamesDeferred in scanner.ts.
-  private metaByPath = new Map<string, SessionFileMeta>();
   private nameResolveQueue: SessionHeader[] = [];
   private nameResolveScheduled = false;
   private nameResolveSeq = 0;
+  private olderNameQueue: SessionHeader[] = [];
+  private olderNameScanRunning = false;
+
+  private stopLoading(): void {
+    this.loadingAbort.abort();
+    this.index.flush();
+  }
   private nameResolvedPaths = new Set<string>();
 
   private mode: "list" | "rename" = "list";
@@ -812,18 +822,17 @@ class FastResumePicker extends Container {
     currentSessionPath: string | undefined,
     initialCurrentSessions: SessionHeader[],
     remainingCurrentMetas: SessionFileMeta[],
-    currentMetas: SessionFileMeta[],
     done: (result: FastResumeResult) => void,
     tuiRequestRender: () => void,
     parentsOnlyStatePath: string,
+    private index: ScopedSessionIndex,
     initialQuery?: string,
   ) {
     super();
     this.theme = theme;
     this.done = done;
     this.tuiRequestRender = tuiRequestRender;
-    // allMetas is populated in the background (the all-dirs stat is deferred
-    // off the first-paint critical path); seeded here with current-scope metas.
+    // The All-scope metadata is populated only when All is requested.
     this.allMetas = [];
     this.cwd = currentCwd;
     this.sessionDir = sessionDir;
@@ -856,19 +865,19 @@ class FastResumePicker extends Container {
     // Wire session list events
     this.sessionList.onSelect = (sessionPath) => {
       this.header.clearStatusTimeout();
-      this.loadingAbort?.abort();
+      this.stopLoading();
       this.nameResolveSeq++; // cancel any pending name-resolution ticks
       this.done({ sessionPath, cancelled: false });
     };
     this.sessionList.onCancel = () => {
       this.header.clearStatusTimeout();
-      this.loadingAbort?.abort();
+      this.stopLoading();
       this.nameResolveSeq++;
       this.done({ cancelled: true });
     };
     this.sessionList.onExit = () => {
       this.header.clearStatusTimeout();
-      this.loadingAbort?.abort();
+      this.stopLoading();
       this.nameResolveSeq++;
       this.done({ cancelled: true });
     };
@@ -901,6 +910,7 @@ class FastResumePicker extends Container {
     this.sessionList.onDeleteSession = async (sessionPath) => {
       const result = await deleteSessionFile(sessionPath);
       if (result.ok) {
+        this.index.forget(sessionPath);
         // Remove from both caches
         if (this.currentSessions) {
           this.currentSessions = this.currentSessions.filter((s) => s.path !== sessionPath);
@@ -932,11 +942,6 @@ class FastResumePicker extends Container {
     // Build layout
     this.buildBaseLayout(this.sessionList);
 
-    // Seed the path → meta lookup from the current-scope metas (cheap — one
-    // dir). The all-scope metas are merged in by the background all-load. Rows
-    // are already visible with the correct firstMessage; rename names populate
-    // in-place as their tails resolve.
-    for (const m of currentMetas) this.metaByPath.set(m.path, m);
     this.enqueueNameResolution(initialCurrentSessions);
 
     // #2 — Current scope shows the top-N headers immediately; the rest stream
@@ -949,11 +954,7 @@ class FastResumePicker extends Container {
     if (this.currentLoading) this.startCurrentLoadBackground();
     this.header.loading = false;
 
-    // Pre-load the all-scope metas + headers in the background. This stats all
-    // session dirs (the ~100ms-at-scale cost that used to block first paint)
-    // off the critical path, then forward-loads headers in cooperative batches
-    // so switching to "all" scope is instant.
-    this.startAllLoadBackground();
+    // Leave other projects untouched until the user switches to All.
   }
 
   private enterRenameMode(sessionPath: string, currentName?: string): void {
@@ -1002,46 +1003,38 @@ class FastResumePicker extends Container {
     }
   }
 
-  private rescanCurrentScope(): SessionHeader[] {
-    if (!this.sessionDir) return [];
-    const metas = sortByModifiedDesc(scanSessionDir(this.sessionDir));
-    let headers = loadSessionHeaders(metas);
-    if (!this.usesDefaultSessionDir) {
-      headers = filterByCwd(headers, this.cwd);
-    }
-    return sortByModified(headers);
-  }
-
-  private rescanAllScope(): SessionHeader[] {
-    if (this.usesDefaultSessionDir) {
-      const metas = scanAllSessionDirs();
-      const headers = loadSessionHeaders(metas);
-      return sortByModified(headers);
-    }
-    if (!this.sessionDir) return [];
-    const metas = sortByModifiedDesc(scanSessionDir(this.sessionDir));
-    const headers = loadSessionHeaders(metas);
-    return sortByModified(headers);
+  private rescanScope(scope: PickerScope): SessionHeader[] {
+    const metas = scope === "all"
+      ? loadAllSessionMetas(this.sessionDir, this.usesDefaultSessionDir)
+      : this.sessionDir ? scanSessionDir(this.sessionDir) : [];
+    const headers = this.index.load(metas);
+    const visible = scope === "current" && !this.usesDefaultSessionDir ? filterByCwd(headers, this.cwd) : headers;
+    this.enqueueNameResolution(visible);
+    return sortByModified(visible);
   }
 
   private async refreshSessionsAfterMutation(): Promise<void> {
     // Rescan from disk so renames, deletes, and newly created sessions are
     // reflected in the list. This mirrors upstream's loadScope(scope, "refresh").
     // Bump the sequence numbers first so any in-progress background loads
-    // (current top-N remainder or all-scope) stop before they can overwrite
-    // the rescanned data. rescanCurrentScope/AllScope do a full load (combined
-    // forward+tail) so the refreshed names are accurate.
+    // stop before they can overwrite the refreshed data.
     this.allLoadSeq++;
     this.currentLoadSeq++;
+    this.nameResolveSeq++;
+    this.nameResolveQueue = [];
+    this.olderNameQueue = [];
+    this.nameResolvedPaths.clear();
+    this.allLoading = false;
+    this.allSessions = null;
     this.currentLoading = false;
     this.remainingCurrentMetas = [];
     try {
       if (this.scope === "current") {
-        this.currentSessions = this.rescanCurrentScope();
+        this.currentSessions = this.rescanScope("current");
         this.sessionList.setSessions(this.currentSessions, false);
       } else {
         this.allLoading = true;
-        this.allSessions = this.rescanAllScope();
+        this.allSessions = this.rescanScope("all");
         this.allLoading = false;
         this.sessionList.setSessions(this.allSessions, true);
       }
@@ -1100,7 +1093,7 @@ class FastResumePicker extends Container {
     };
 
     const loadBatch = () => {
-      if (seq !== this.currentLoadSeq) { this.currentLoading = false; return; } // stale
+      if (seq !== this.currentLoadSeq) return;
       if (this.loadingAbort?.signal.aborted) { this.currentLoading = false; return; }
 
       const batch = sorted.slice(offset, offset + BATCH_SIZE);
@@ -1113,7 +1106,7 @@ class FastResumePicker extends Container {
 
       let headers: SessionHeader[];
       try {
-        headers = loadSessionHeadersForward(batch);
+        headers = this.index.load(batch);
       } catch (err) {
         this.currentLoading = false;
         this.handleCurrentLoadError(seq, err);
@@ -1144,8 +1137,7 @@ class FastResumePicker extends Container {
   // Kick off the background all-scope load: first stat all session dirs (the
   // ~100ms-at-scale cost deferred off the first-paint critical path), then
   // forward-load headers in cooperative batches. Idempotent — a no-op if a
-  // load is already running or already complete. The constructor calls this
-  // once so switching to "all" scope is instant; toggleScope relies on it.
+  // load is already running or already complete. Called only for All.
   private startAllLoadBackground(): void {
     if (this.allLoading) return;        // already running
     if (this.allSessions !== null) return; // already complete
@@ -1154,11 +1146,11 @@ class FastResumePicker extends Container {
     setImmediate(() => this.runAllLoadMetas(seq));
   }
 
-  // Phase 1: stat all session dirs in the background, merge into metaByPath,
+  // Phase 1: stat all session dirs in the background,
   // then dispatch phase 2 (header batches). Releases allLoading and aborts if
   // superseded by a newer load (e.g. a refresh).
   private runAllLoadMetas(seq: number): void {
-    if (seq !== this.allLoadSeq) { this.allLoading = false; return; }
+    if (seq !== this.allLoadSeq) return;
     if (this.loadingAbort?.signal.aborted) { this.allLoading = false; return; }
 
     let allMetas: SessionFileMeta[];
@@ -1169,11 +1161,8 @@ class FastResumePicker extends Container {
       this.handleAllLoadError(seq, err);
       return;
     }
-    if (seq !== this.allLoadSeq) { this.allLoading = false; return; }
+    if (seq !== this.allLoadSeq) return;
     this.allMetas = allMetas;
-    for (const m of allMetas) {
-      if (!this.metaByPath.has(m.path)) this.metaByPath.set(m.path, m);
-    }
     this.runAllLoadHeaders(seq, sortByModifiedDesc(allMetas));
   }
 
@@ -1197,7 +1186,7 @@ class FastResumePicker extends Container {
     }
 
     const loadBatch = () => {
-      if (seq !== this.allLoadSeq) { this.allLoading = false; return; } // stale — release
+      if (seq !== this.allLoadSeq) return; // stale — release
       if (this.loadingAbort?.signal.aborted) { this.allLoading = false; return; }
 
       const batch = sorted.slice(offset, offset + BATCH_SIZE);
@@ -1225,7 +1214,7 @@ class FastResumePicker extends Container {
         // Forward-only: the rename name resolves in the background via
         // resolveSessionNamesDeferred (enqueued below), so rows appear with the
         // correct firstMessage immediately and names populate in-place.
-        headers = loadSessionHeadersForward(batch);
+        headers = this.index.load(batch);
       } catch (err) {
         this.allLoading = false;
         this.handleAllLoadError(seq, err);
@@ -1278,7 +1267,11 @@ class FastResumePicker extends Container {
     for (const h of headers) {
       if (this.nameResolvedPaths.has(h.path)) continue;
       this.nameResolvedPaths.add(h.path);
-      if (h._fwdReachedEof) continue; // forward pass saw every session_info
+      if (h._fwdReachedEof) {
+        const meta = this.index.metaFor(h);
+        if (meta) this.index.remember(meta, h);
+        continue;
+      }
       this.nameResolveQueue.push(h);
     }
     this.scheduleNameResolution();
@@ -1304,22 +1297,62 @@ class FastResumePicker extends Container {
 
     // Pure core: skip reached-EOF headers, bound each tail by the forward
     // pass's consumed bytes. Returns only paths whose tail found a session_info.
-    const updates = resolveSessionNamesDeferred(batch, this.metaByPath);
+    const metas = new Map<string, SessionFileMeta>();
+    for (const h of batch) {
+      const meta = this.index.metaFor(h);
+      if (meta) metas.set(h.path, meta);
+    }
+    const updates = resolveSessionNamesDeferred(batch, metas);
 
     let updatedAny = false;
-    for (const [path, name] of updates) {
-      if (seq !== this.nameResolveSeq) return; // stale — picker exited/aborted
-      if (this.applyNameUpdate(path, name)) updatedAny = true;
+    for (const h of batch) {
+      const meta = this.index.metaFor(h);
+      if (!meta) continue;
+      if (updates.has(h.path)) {
+        const name = updates.get(h.path);
+        this.index.remember(meta, { ...h, name });
+        if (this.applyNameUpdate(h.path, name)) updatedAny = true;
+      } else {
+        this.olderNameQueue.push(h);
+      }
     }
 
-    if (updatedAny) {
-      const sessions = this.scope === "all" ? (this.allSessions ?? []) : (this.currentSessions ?? []);
-      const showCwd = this.scope === "all";
-      this.sessionList.setSessions(sessions, showCwd);
-      this.tuiRequestRender();
-    }
-
+    if (updatedAny) this.renderResolvedNames();
     if (this.nameResolveQueue.length > 0) this.scheduleNameResolution();
+    if (!this.olderNameScanRunning && this.olderNameQueue.length > 0) {
+      this.olderNameScanRunning = true;
+      void this.scanOlderNames(seq);
+    }
+  }
+
+  private async scanOlderNames(seq: number): Promise<void> {
+    const signal = this.loadingAbort.signal;
+    try {
+      while (!signal.aborted && seq === this.nameResolveSeq) {
+        const h = this.olderNameQueue.shift();
+        if (!h) break;
+        const meta = this.index.metaFor(h);
+        if (!meta) continue;
+        const result = await findOlderName(meta, h._fwdConsumedBytes ?? 0, signal);
+        if (signal.aborted || seq !== this.nameResolveSeq) return;
+        if (!result) continue;
+        const name = result.found ? result.name : h.name;
+        this.index.remember(meta, { ...h, name });
+        if (name !== h.name && this.applyNameUpdate(h.path, name)) this.renderResolvedNames();
+      }
+    } finally {
+      this.olderNameScanRunning = false;
+      if (!signal.aborted && this.olderNameQueue.length > 0) {
+        this.olderNameScanRunning = true;
+        void this.scanOlderNames(this.nameResolveSeq);
+      }
+    }
+  }
+
+  private renderResolvedNames(): void {
+    const sessions = this.scope === "all" ? (this.allSessions ?? []) : (this.currentSessions ?? []);
+    this.sessionList.setSessions(sessions, this.scope === "all", true);
+    this.tuiRequestRender();
   }
 
   // Apply a resolved name to the session with the given path in both the
@@ -1355,10 +1388,7 @@ class FastResumePicker extends Container {
         this.header.loading = false;
         this.sessionList.setSessions(this.allSessions, true);
       } else {
-        // All-scope load is in progress (started at construction: metas stat
-        // → header batches). Show the loading indicator until it lands; the
-        // background load updates the list as batches complete. startAllLoadBackground
-        // is idempotent, so this also restarts the load if a refresh cancelled it.
+        // Load other projects on demand, streaming results as they arrive.
         this.header.loading = true;
         this.startAllLoadBackground();
       }
@@ -1410,22 +1440,20 @@ async function showFastResumePicker(
   const usesDefaultSessionDir = getUsesDefaultSessionDir(ctx.sessionManager);
 
   const t0 = Date.now();
+  const index = new ScopedSessionIndex(join(getAgentDir(), "pi-fast-resume-index"));
 
   // #2 — Forward-load only the top-N most-recent current-scope sessions before
   // first paint; the rest stream in from the background. The current-scope
-  // stat is cheap (one dir); the all-dirs stat (~100ms at scale) is deferred
-  // off the first-paint critical path — the picker stats all dirs in the
-  // background before it starts the all-scope header load.
+  // stat is scoped to one dir. Other dirs are scanned only on demand.
   const {
     headers: currentSessions,
     remaining: remainingCurrentMetas,
-    allMetas: currentMetas,
-  } = loadCurrentSessionsTopN(cwd, sessionDir, usesDefaultSessionDir, IMMEDIATE_CURRENT_COUNT);
+  } = loadCurrentSessionsTopN(cwd, sessionDir, usesDefaultSessionDir, IMMEDIATE_CURRENT_COUNT, index);
 
   const loadTime = Date.now() - t0;
 
   ctx.ui.notify(
-    `Fast resume: ${currentSessions.length} current${remainingCurrentMetas.length > 0 ? " (streaming)" : ""}, all-scope in background in ${loadTime}ms`,
+    `Fast resume: ${currentSessions.length} current${remainingCurrentMetas.length > 0 ? " (streaming)" : ""}, loaded in ${loadTime}ms`,
     "info",
   );
 
@@ -1455,10 +1483,10 @@ async function showFastResumePicker(
         ctx.sessionManager.getSessionFile(),
         currentSessions,
         remainingCurrentMetas,
-        currentMetas,
         (result) => done(result),
         () => _tui.requestRender(),
         join(getAgentDir(), "pi-fast-resume-state.json"),
+        index,
         initialQuery,
       );
 
